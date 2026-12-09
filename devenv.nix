@@ -24,7 +24,7 @@ in
     # needed for lxml
     libxml2
     libxslt
-    libz
+    zlib
     (buildEnv {
       name = "python";
       paths = [
