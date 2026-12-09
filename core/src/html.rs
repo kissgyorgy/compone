@@ -1,19 +1,18 @@
-use std::fmt::Write;
-
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
-use crate::component::{empty_param_specs, empty_signature, make_dynamic_class};
+use crate::component::{empty_param_specs, empty_signature, make_dynamic_class, make_dynamic_subclass};
 use crate::escape::{
-    escape_str, escape_str_into, escape_to_string, is_safe_or_markup_value, safe_from_string,
+    escape_str, escape_str_into, escape_to_string, is_exact_safe_or_markup, is_safe_or_markup_fast,
+    is_safe_or_markup_value, push_i64, safe_from_string,
 };
 use crate::utils::{classes, is_python_keyword};
 
 pub fn attrs_to_dict(attrs: &Bound<'_, PyAny>, target: &Bound<'_, PyDict>) -> PyResult<()> {
     for item in attrs.call_method0("items")?.try_iter()? {
         let item = item?;
-        let pair = item.downcast::<PyTuple>()?;
+        let pair = item.cast::<PyTuple>()?;
         target.set_item(pair.get_item(0)?, pair.get_item(1)?)?;
     }
     Ok(())
@@ -31,95 +30,130 @@ pub fn parse_html_class(kwargs: &Bound<'_, PyDict>) -> PyResult<()> {
     Ok(())
 }
 
-pub fn render_attributes_from_pairs(
+#[inline]
+pub fn render_attributes_into(
     py: Python<'_>,
-    props: &[(String, Py<PyAny>)],
-) -> PyResult<String> {
-    let mut rendered = String::with_capacity(props.len() * 16);
+    props: &[(Py<PyString>, Py<PyAny>)],
+    rendered: &mut String,
+) -> PyResult<()> {
     let has_bool = props
         .iter()
-        .any(|(_, value)| value.bind(py).downcast::<PyBool>().is_ok());
+        .any(|(_, value)| value.bind(py).is_exact_instance_of::<PyBool>());
 
     if has_bool {
         for (raw_key, raw_value) in props {
             let value = raw_value.bind(py);
-            let Ok(value_bool) = value.downcast::<PyBool>() else {
-                continue;
-            };
-            if value_bool.extract::<bool>()? {
+            if value.is_exact_instance_of::<PyBool>() && value.extract::<bool>()? {
                 rendered.push(' ');
-                render_attribute_key_into(raw_key, &mut rendered);
+                push_py_attribute_key(py, raw_key, rendered);
             }
         }
     }
 
     for (raw_key, raw_value) in props {
         let value = raw_value.bind(py);
-        if value.is_none() || (has_bool && value.downcast::<PyBool>().is_ok()) {
+        if value.is_none() || (has_bool && value.is_exact_instance_of::<PyBool>()) {
             continue;
         }
 
-        let value_type = value.get_type().as_ptr();
-        if value_type == py.get_type::<PyString>().as_ptr() {
-            // SAFETY: The exact type pointer was checked above.
-            let value = unsafe { value.downcast_unchecked::<PyString>() }.to_string_lossy();
-            if value.contains('"') && value.contains('\'') {
+        if value.is_exact_instance_of::<PyString>() {
+            let s = value.cast::<PyString>()?;
+            let owned;
+            let text = if let Ok(s_ref) = s.to_str() {
+                s_ref
+            } else {
+                owned = s.to_string_lossy();
+                owned.as_ref()
+            };
+            if text.contains('"') && text.contains('\'') {
                 return Err(PyValueError::new_err(
                     "Both single and double quotes in attribute value",
                 ));
             }
-            rendered.reserve(raw_key.len() + value.len() + 4);
             rendered.push(' ');
-            render_attribute_key_into(raw_key, &mut rendered);
+            push_py_attribute_key(py, raw_key, rendered);
             rendered.push_str("=\"");
-            escape_str_into(&value, &mut rendered);
+            escape_str_into(text, rendered);
             rendered.push('"');
             continue;
         }
-        if value_type == py.get_type::<PyInt>().as_ptr() {
-            // SAFETY: The exact type pointer was checked above.
-            let value = unsafe { value.downcast_unchecked::<PyInt>() };
-            if let Ok(value) = value.extract::<i64>() {
+
+        if value.is_exact_instance_of::<PyInt>() {
+            if let Ok(int_val) = value.extract::<i64>() {
                 rendered.push(' ');
-                render_attribute_key_into(raw_key, &mut rendered);
+                push_py_attribute_key(py, raw_key, rendered);
                 rendered.push_str("=\"");
-                write!(rendered, "{value}").expect("writing to String cannot fail");
+                push_i64(int_val, rendered);
                 rendered.push('"');
                 continue;
             }
         }
-        if value_type == py.get_type::<PyFloat>().as_ptr() {
+
+        if value.is_exact_instance_of::<PyTuple>() {
+            let values = value.cast::<PyTuple>()?;
             rendered.push(' ');
-            render_attribute_key_into(raw_key, &mut rendered);
+            push_py_attribute_key(py, raw_key, rendered);
             rendered.push_str("=\"");
-            escape_str_into(&value.str()?.to_string_lossy(), &mut rendered);
+            render_attribute_sequence(values.iter_borrowed().map(|b| b.to_owned()), rendered)?;
             rendered.push('"');
             continue;
         }
-        if value_type == py.get_type::<PyTuple>().as_ptr() {
-            // SAFETY: The exact type pointer was checked above.
-            let values = unsafe { value.downcast_unchecked::<PyTuple>() };
+
+        if value.is_exact_instance_of::<PyList>() {
+            let values = value.cast::<PyList>()?;
             rendered.push(' ');
-            render_attribute_key_into(raw_key, &mut rendered);
+            push_py_attribute_key(py, raw_key, rendered);
             rendered.push_str("=\"");
-            render_attribute_sequence(py, values.iter(), &mut rendered)?;
+            render_attribute_sequence(values.iter(), rendered)?;
             rendered.push('"');
             continue;
         }
-        if value_type == py.get_type::<PyList>().as_ptr() {
-            // SAFETY: The exact type pointer was checked above.
-            let values = unsafe { value.downcast_unchecked::<PyList>() };
+
+        if value.is_exact_instance_of::<PyFloat>() {
             rendered.push(' ');
-            render_attribute_key_into(raw_key, &mut rendered);
+            push_py_attribute_key(py, raw_key, rendered);
             rendered.push_str("=\"");
-            render_attribute_sequence(py, values.iter(), &mut rendered)?;
+            escape_str_into(&value.str()?.to_string_lossy(), rendered);
             rendered.push('"');
+            continue;
+        }
+
+        if is_safe_or_markup_fast(py, value)? {
+            let owned;
+            let text = if is_exact_safe_or_markup(py, value) {
+                if let Ok(s) = value.cast::<PyString>() {
+                    if let Ok(s_ref) = s.to_str() {
+                        s_ref
+                    } else {
+                        owned = value.str()?.to_string_lossy().into_owned();
+                        owned.as_str()
+                    }
+                } else {
+                    owned = value.str()?.to_string_lossy().into_owned();
+                    owned.as_str()
+                }
+            } else {
+                owned = value.str()?.to_string_lossy().into_owned();
+                owned.as_str()
+            };
+            if text.contains('"') && text.contains('\'') {
+                return Err(PyValueError::new_err(
+                    "Both single and double quotes in attribute value",
+                ));
+            }
+            rendered.push(' ');
+            push_py_attribute_key(py, raw_key, rendered);
+            rendered.push('=');
+            let quote = if text.contains('"') { '\'' } else { '"' };
+            rendered.push(quote);
+            rendered.push_str(text);
+            rendered.push(quote);
             continue;
         }
 
         let escaped_value = render_attribute_value(value)?;
         rendered.push(' ');
-        render_attribute_key_into(raw_key, &mut rendered);
+        push_py_attribute_key(py, raw_key, rendered);
         rendered.push('=');
         let quote = if escaped_value.contains('"') { '\'' } else { '"' };
         rendered.push(quote);
@@ -127,11 +161,20 @@ pub fn render_attributes_from_pairs(
         rendered.push(quote);
     }
 
-    Ok(rendered)
+    Ok(())
+}
+
+#[inline]
+fn push_py_attribute_key(py: Python<'_>, raw_key: &Py<PyString>, rendered: &mut String) {
+    let key_bound = raw_key.bind(py);
+    if let Ok(key_str) = key_bound.to_str() {
+        render_attribute_key_into(key_str, rendered);
+    } else {
+        render_attribute_key_into(&key_bound.to_string_lossy(), rendered);
+    }
 }
 
 fn render_attribute_sequence<'py>(
-    py: Python<'py>,
     values: impl Iterator<Item = Bound<'py, PyAny>>,
     rendered: &mut String,
 ) -> PyResult<()> {
@@ -142,10 +185,13 @@ fn render_attribute_sequence<'py>(
         } else {
             rendered.push(' ');
         }
-        if item.get_type().as_ptr() == py.get_type::<PyString>().as_ptr() {
-            // SAFETY: The exact type pointer was checked above.
-            let item = unsafe { item.downcast_unchecked::<PyString>() };
-            escape_str_into(&item.to_string_lossy(), rendered);
+        if item.is_exact_instance_of::<PyString>() {
+            let s = item.cast::<PyString>()?;
+            if let Ok(text) = s.to_str() {
+                escape_str_into(text, rendered);
+            } else {
+                escape_str_into(&s.to_string_lossy(), rendered);
+            }
         } else {
             escape_str_into(&item.str()?.to_string_lossy(), rendered);
         }
@@ -153,7 +199,20 @@ fn render_attribute_sequence<'py>(
     Ok(())
 }
 
+#[inline]
 fn render_attribute_key_into(raw_key: &str, rendered: &mut String) {
+    if raw_key == "class_" {
+        rendered.push_str("class");
+        return;
+    }
+    if !raw_key
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'_' | b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        rendered.push_str(raw_key);
+        return;
+    }
     let key = match raw_key.strip_suffix('_') {
         Some(no_underscore) if is_python_keyword(no_underscore) => no_underscore,
         _ => raw_key,
@@ -170,14 +229,14 @@ fn render_attribute_key_into(raw_key: &str, rendered: &mut String) {
 
 fn render_attribute_value(value: &Bound<'_, PyAny>) -> PyResult<String> {
     let py = value.py();
-    if let Ok(string) = value.downcast::<PyString>() {
+    if let Ok(string) = value.cast::<PyString>() {
         let value_string = string.to_string_lossy().into_owned();
         if value_string.contains('"') && value_string.contains('\'') {
             return Err(PyValueError::new_err(
                 "Both single and double quotes in attribute value",
             ));
         }
-        if value.get_type().as_ptr() == py.get_type::<PyString>().as_ptr() {
+        if value.is_exact_instance_of::<PyString>() {
             return Ok(escape_str(&value_string));
         }
         if is_safe_or_markup_value(py, value)? {
@@ -190,18 +249,18 @@ fn render_attribute_value(value: &Bound<'_, PyAny>) -> PyResult<String> {
         return Ok(value.str()?.to_string_lossy().into_owned());
     }
 
-    if let Ok(value_int) = value.downcast::<PyInt>() {
+    if let Ok(value_int) = value.cast::<PyInt>() {
         if let Ok(value_i64) = value_int.extract::<i64>() {
             return Ok(value_i64.to_string());
         }
         return Ok(escape_str(&value.str()?.to_string_lossy()));
     }
 
-    if value.downcast::<PyFloat>().is_ok() {
+    if value.cast::<PyFloat>().is_ok() {
         return Ok(escape_str(&value.str()?.to_string_lossy()));
     }
 
-    if value.downcast::<PyTuple>().is_ok() || value.downcast::<PyList>().is_ok() {
+    if value.cast::<PyTuple>().is_ok() || value.cast::<PyList>().is_ok() {
         let mut joined = String::new();
         for elem in value.try_iter()? {
             if !joined.is_empty() {
@@ -218,13 +277,31 @@ fn render_attribute_value(value: &Bound<'_, PyAny>) -> PyResult<String> {
 #[pyfunction]
 #[allow(non_snake_case)]
 pub fn Element(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
-    make_element_class(py, name, &capitalize(name), "element", false, false, None, "compone.elements")
+    make_element_class(
+        py,
+        name,
+        &capitalize(name),
+        "element",
+        false,
+        false,
+        None,
+        "compone.elements",
+    )
 }
 
 #[pyfunction]
 #[allow(non_snake_case)]
 pub fn VoidElement(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
-    make_element_class(py, name, &capitalize(name), "void", false, false, None, "compone.elements")
+    make_element_class(
+        py,
+        name,
+        &capitalize(name),
+        "void",
+        false,
+        false,
+        None,
+        "compone.elements",
+    )
 }
 
 #[pyfunction]
@@ -234,14 +311,10 @@ pub fn CustomHTMLElement(
     name: &str,
     class_: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
-    let builtins = py.import("builtins")?;
-    let type_ = builtins.getattr("type")?;
     let attrs = PyDict::new(py);
     attrs.set_item("_name", name)?;
     let module: String = class_.getattr("__module__")?.extract()?;
-    attrs.set_item("__module__", module)?;
-    let bases = PyTuple::new(py, [class_])?;
-    type_.call1((capitalize(name), bases, attrs)).map(Bound::unbind)
+    make_dynamic_subclass(py, &capitalize(name), &module, class_, &attrs)
 }
 
 #[pyfunction]

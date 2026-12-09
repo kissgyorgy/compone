@@ -4,10 +4,14 @@ use pyo3::types::{PyDict, PyIterator, PyString};
 use std::collections::HashSet;
 
 pub fn is_python_str(value: &Bound<'_, PyAny>) -> PyResult<bool> {
-    Ok(value.downcast::<PyString>().is_ok())
+    Ok(value.cast::<PyString>().is_ok())
 }
 
+#[inline]
 pub fn is_python_keyword(value: &str) -> bool {
+    if !(2..=8).contains(&value.len()) {
+        return false;
+    }
     matches!(
         value,
         "False"
@@ -114,7 +118,7 @@ pub fn make_class_list(arg: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
         return Ok(value.split_whitespace().map(ToOwned::to_owned).collect());
     }
 
-    if let Ok(dict) = arg.downcast::<PyDict>() {
+    if let Ok(dict) = arg.cast::<PyDict>() {
         let mut pieces = Vec::new();
         for (class_name, enabled) in dict.iter() {
             if enabled.is_truthy()? {
