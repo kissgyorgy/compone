@@ -32,16 +32,19 @@ class ComponentDecorator(Protocol):
     ) -> ComponentFunction: ...
 
 
+_BenchmarkArg = TypeVar("_BenchmarkArg")
+
+
 class Benchmark(Protocol):
     def __call__(self, target: Callable[[], str], /) -> str: ...
 
     def pedantic(
         self,
-        target: Callable[[tuple[int, int]], str],
+        target: Callable[[_BenchmarkArg], str],
         *,
         setup: Callable[
             [],
-            tuple[tuple[tuple[int, int]], dict[str, object]],
+            tuple[tuple[_BenchmarkArg], dict[str, object]],
         ],
         rounds: int,
         iterations: int,
@@ -786,3 +789,351 @@ def test_imported_components_jinja2_imported_macros(benchmark: Benchmark):
 
     result = benchmark(run_jinja2)
     assert result == IMPORTED_EXPECTED
+
+
+SMALL_CARD_UNIQUE_COUNT = 200
+SMALL_CARD_UNIQUE_VALUES: tuple[SmallCardData, ...] = tuple(
+    {
+        "title": f"Launch Notes {index}",
+        "body": f"Fast Rust rendering {index}",
+        "href": f"/notes/{index}",
+    }
+    for index in range(SMALL_CARD_UNIQUE_COUNT)
+)
+SMALL_CARD_UNIQUE_EXPECTED = tuple(
+    (
+        '<article class="card" data-id="42">'
+        f"<h2>Launch Notes {index}</h2>"
+        f"<p>Fast Rust rendering {index}</p>"
+        f'<a href="/notes/{index}">Read more</a>'
+        "</article>"
+    )
+    for index in range(SMALL_CARD_UNIQUE_COUNT)
+)
+
+MEDIUM_PANEL_UNIQUE_COUNT = 100
+MEDIUM_PANEL_UNIQUE_VALUES: tuple[tuple[str, list[StatData]], ...] = tuple(
+    (
+        f"Build metrics {index}",
+        [
+            {"label": f"Requests {index}", "value": f"{128 + index}k", "status": "ok"},
+            *STATS[1:],
+        ],
+    )
+    for index in range(MEDIUM_PANEL_UNIQUE_COUNT)
+)
+MEDIUM_PANEL_UNIQUE_EXPECTED = tuple(
+    (
+        f'<section class="panel"><h2>Build metrics {index}</h2><ul>'
+        '<li class="status status-ok" data-status="ok">'
+        f'<span class="label">Requests {index}</span>'
+        f"<strong>{128 + index}k</strong></li>"
+        '<li class="status status-ok" data-status="ok">'
+        '<span class="label">Latency</span><strong>18ms</strong></li>'
+        '<li class="status status-warn" data-status="warn">'
+        '<span class="label">Errors</span><strong>7</strong></li>'
+        '<li class="status status-ok" data-status="ok">'
+        '<span class="label">Workers</span><strong>12</strong></li>'
+        "</ul></section>"
+    )
+    for index in range(MEDIUM_PANEL_UNIQUE_COUNT)
+)
+
+NESTED_BOARD_UNIQUE_COUNT = 100
+NESTED_BOARD_UNIQUE_VALUES: tuple[tuple[str, list[BoardGroupData]], ...] = tuple(
+    (
+        f"Component map {index}",
+        [
+            {
+                "title": f"Core {index}",
+                "items": NESTED_GROUPS[0]["items"],
+            },
+            *NESTED_GROUPS[1:],
+        ],
+    )
+    for index in range(NESTED_BOARD_UNIQUE_COUNT)
+)
+NESTED_BOARD_UNIQUE_EXPECTED = tuple(
+    NESTED_BOARD_EXPECTED.replace(
+        "<h2>Component map</h2>",
+        f"<h2>Component map {index}</h2>",
+    ).replace(
+        "<h3>Core</h3>",
+        f"<h3>Core {index}</h3>",
+    )
+    for index in range(NESTED_BOARD_UNIQUE_COUNT)
+)
+
+BIG_PAGE_UNIQUE_COUNT = 50
+BIG_PAGE_UNIQUE_VALUES: tuple[list[NavItemData], ...] = tuple(
+    [
+        {"href": f"/{index}", "label": f"Home {index}"},
+        *NAV_ITEMS[1:],
+    ]
+    for index in range(BIG_PAGE_UNIQUE_COUNT)
+)
+BIG_PAGE_UNIQUE_EXPECTED = tuple(
+    BIG_PAGE_EXPECTED.replace(
+        '<a href="/">Home</a>',
+        f'<a href="/{index}">Home {index}</a>',
+    )
+    for index in range(BIG_PAGE_UNIQUE_COUNT)
+)
+
+
+@pytest.mark.benchmark(group="small_card_unique")
+def test_small_card_unique_compone(benchmark: Benchmark):
+    outputs: list[str] = []
+    values = iter(SMALL_CARD_UNIQUE_VALUES)
+
+    def setup() -> tuple[tuple[SmallCardData], dict[str, object]]:
+        return (next(values),), {}
+
+    def run_compone(card: SmallCardData) -> str:
+        result = str(SmallCard(**card))
+        outputs.append(result)
+        return result
+
+    result = benchmark.pedantic(
+        run_compone,
+        setup=setup,
+        rounds=SMALL_CARD_UNIQUE_COUNT,
+        iterations=1,
+    )
+    assert result == outputs[-1]
+
+    if len(outputs) < SMALL_CARD_UNIQUE_COUNT:
+        for card in SMALL_CARD_UNIQUE_VALUES[len(outputs) :]:
+            outputs.append(str(SmallCard(**card)))
+
+    assert (
+        tuple(str.__str__(output) for output in outputs) == SMALL_CARD_UNIQUE_EXPECTED
+    )
+
+
+@pytest.mark.benchmark(group="small_card_unique")
+def test_small_card_unique_jinja2(benchmark: Benchmark):
+    env = make_environment(TEMPLATES)
+    outputs: list[str] = []
+    values = iter(SMALL_CARD_UNIQUE_VALUES)
+
+    def setup() -> tuple[tuple[SmallCardData], dict[str, object]]:
+        return (next(values),), {}
+
+    def run_jinja2(card: SmallCardData) -> str:
+        result = render_template(env, "small_card.html", **card)
+        outputs.append(result)
+        return result
+
+    result = benchmark.pedantic(
+        run_jinja2,
+        setup=setup,
+        rounds=SMALL_CARD_UNIQUE_COUNT,
+        iterations=1,
+    )
+    assert result == outputs[-1]
+
+    if len(outputs) < SMALL_CARD_UNIQUE_COUNT:
+        for card in SMALL_CARD_UNIQUE_VALUES[len(outputs) :]:
+            outputs.append(render_template(env, "small_card.html", **card))
+
+    assert tuple(outputs) == SMALL_CARD_UNIQUE_EXPECTED
+
+
+@pytest.mark.benchmark(group="medium_panel_unique")
+def test_medium_panel_unique_compone(benchmark: Benchmark):
+    outputs: list[str] = []
+    values = iter(MEDIUM_PANEL_UNIQUE_VALUES)
+
+    def setup() -> tuple[tuple[tuple[str, list[StatData]]], dict[str, object]]:
+        return (next(values),), {}
+
+    def run_compone(item: tuple[str, list[StatData]]) -> str:
+        title, stats = item
+        result = str(StatsPanel(title, stats))
+        outputs.append(result)
+        return result
+
+    result = benchmark.pedantic(
+        run_compone,
+        setup=setup,
+        rounds=MEDIUM_PANEL_UNIQUE_COUNT,
+        iterations=1,
+    )
+    assert result == outputs[-1]
+
+    if len(outputs) < MEDIUM_PANEL_UNIQUE_COUNT:
+        for title, stats in MEDIUM_PANEL_UNIQUE_VALUES[len(outputs) :]:
+            outputs.append(str(StatsPanel(title, stats)))
+
+    assert (
+        tuple(str.__str__(output) for output in outputs) == MEDIUM_PANEL_UNIQUE_EXPECTED
+    )
+
+
+@pytest.mark.benchmark(group="medium_panel_unique")
+def test_medium_panel_unique_jinja2(benchmark: Benchmark):
+    env = make_environment(TEMPLATES)
+    outputs: list[str] = []
+    values = iter(MEDIUM_PANEL_UNIQUE_VALUES)
+
+    def setup() -> tuple[tuple[tuple[str, list[StatData]]], dict[str, object]]:
+        return (next(values),), {}
+
+    def run_jinja2(item: tuple[str, list[StatData]]) -> str:
+        title, stats = item
+        result = render_template(env, "medium_panel.html", title=title, items=stats)
+        outputs.append(result)
+        return result
+
+    result = benchmark.pedantic(
+        run_jinja2,
+        setup=setup,
+        rounds=MEDIUM_PANEL_UNIQUE_COUNT,
+        iterations=1,
+    )
+    assert result == outputs[-1]
+
+    if len(outputs) < MEDIUM_PANEL_UNIQUE_COUNT:
+        for title, stats in MEDIUM_PANEL_UNIQUE_VALUES[len(outputs) :]:
+            outputs.append(
+                render_template(env, "medium_panel.html", title=title, items=stats)
+            )
+
+    assert tuple(outputs) == MEDIUM_PANEL_UNIQUE_EXPECTED
+
+
+@pytest.mark.benchmark(group="nested_board_unique")
+def test_nested_board_unique_compone(benchmark: Benchmark):
+    outputs: list[str] = []
+    values = iter(NESTED_BOARD_UNIQUE_VALUES)
+
+    def setup() -> tuple[tuple[tuple[str, list[BoardGroupData]]], dict[str, object]]:
+        return (next(values),), {}
+
+    def run_compone(item: tuple[str, list[BoardGroupData]]) -> str:
+        title, groups = item
+        result = str(NestedBoard(title, groups))
+        outputs.append(result)
+        return result
+
+    result = benchmark.pedantic(
+        run_compone,
+        setup=setup,
+        rounds=NESTED_BOARD_UNIQUE_COUNT,
+        iterations=1,
+    )
+    assert result == outputs[-1]
+
+    if len(outputs) < NESTED_BOARD_UNIQUE_COUNT:
+        for title, groups in NESTED_BOARD_UNIQUE_VALUES[len(outputs) :]:
+            outputs.append(str(NestedBoard(title, groups)))
+
+    assert (
+        tuple(str.__str__(output) for output in outputs) == NESTED_BOARD_UNIQUE_EXPECTED
+    )
+
+
+@pytest.mark.benchmark(group="nested_board_unique")
+def test_nested_board_unique_jinja2(benchmark: Benchmark):
+    env = make_environment(TEMPLATES)
+    outputs: list[str] = []
+    values = iter(NESTED_BOARD_UNIQUE_VALUES)
+
+    def setup() -> tuple[tuple[tuple[str, list[BoardGroupData]]], dict[str, object]]:
+        return (next(values),), {}
+
+    def run_jinja2(item: tuple[str, list[BoardGroupData]]) -> str:
+        title, groups = item
+        result = render_template(env, "nested_board.html", title=title, groups=groups)
+        outputs.append(result)
+        return result
+
+    result = benchmark.pedantic(
+        run_jinja2,
+        setup=setup,
+        rounds=NESTED_BOARD_UNIQUE_COUNT,
+        iterations=1,
+    )
+    assert result == outputs[-1]
+
+    if len(outputs) < NESTED_BOARD_UNIQUE_COUNT:
+        for title, groups in NESTED_BOARD_UNIQUE_VALUES[len(outputs) :]:
+            outputs.append(
+                render_template(env, "nested_board.html", title=title, groups=groups)
+            )
+
+    assert tuple(outputs) == NESTED_BOARD_UNIQUE_EXPECTED
+
+
+@pytest.mark.benchmark(group="big_page_unique")
+def test_big_page_unique_compone(benchmark: Benchmark):
+    outputs: list[str] = []
+    values = iter(BIG_PAGE_UNIQUE_VALUES)
+
+    def setup() -> tuple[tuple[list[NavItemData]], dict[str, object]]:
+        return (next(values),), {}
+
+    def run_compone(nav_items: list[NavItemData]) -> str:
+        result = str(BigLandingPage(nav_items, FEATURES, PLANS, FAQ_ITEMS))
+        outputs.append(result)
+        return result
+
+    result = benchmark.pedantic(
+        run_compone,
+        setup=setup,
+        rounds=BIG_PAGE_UNIQUE_COUNT,
+        iterations=1,
+    )
+    assert result == outputs[-1]
+
+    if len(outputs) < BIG_PAGE_UNIQUE_COUNT:
+        for nav_items in BIG_PAGE_UNIQUE_VALUES[len(outputs) :]:
+            outputs.append(str(BigLandingPage(nav_items, FEATURES, PLANS, FAQ_ITEMS)))
+
+    assert tuple(str.__str__(output) for output in outputs) == BIG_PAGE_UNIQUE_EXPECTED
+
+
+@pytest.mark.benchmark(group="big_page_unique")
+def test_big_page_unique_jinja2(benchmark: Benchmark):
+    env = make_environment(TEMPLATES)
+    outputs: list[str] = []
+    values = iter(BIG_PAGE_UNIQUE_VALUES)
+
+    def setup() -> tuple[tuple[list[NavItemData]], dict[str, object]]:
+        return (next(values),), {}
+
+    def run_jinja2(nav_items: list[NavItemData]) -> str:
+        result = render_template(
+            env,
+            "big_page.html",
+            nav_items=nav_items,
+            features=FEATURES,
+            plans=PLANS,
+            faq_items=FAQ_ITEMS,
+        )
+        outputs.append(result)
+        return result
+
+    result = benchmark.pedantic(
+        run_jinja2,
+        setup=setup,
+        rounds=BIG_PAGE_UNIQUE_COUNT,
+        iterations=1,
+    )
+    assert result == outputs[-1]
+
+    if len(outputs) < BIG_PAGE_UNIQUE_COUNT:
+        for nav_items in BIG_PAGE_UNIQUE_VALUES[len(outputs) :]:
+            outputs.append(
+                render_template(
+                    env,
+                    "big_page.html",
+                    nav_items=nav_items,
+                    features=FEATURES,
+                    plans=PLANS,
+                    faq_items=FAQ_ITEMS,
+                )
+            )
+
+    assert tuple(outputs) == BIG_PAGE_UNIQUE_EXPECTED
