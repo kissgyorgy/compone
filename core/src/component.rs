@@ -3197,6 +3197,12 @@ fn hash_value_fast(
     if depth == 0 || *remaining == 0 {
         return None;
     }
+    // A previously unseen prefix rules out a cache hit. Avoid walking the
+    // rest of a large input just to discard its first render. A possible
+    // match still requires the full fingerprint and ordered key comparison.
+    if *remaining == MAX_RENDER_CACHE_KEY_VALUES - 4 && !render_cache_should_store(hasher.finish()) {
+        return None;
+    }
     *remaining -= 1;
 
     let ptr = val.as_ptr() as usize;
