@@ -1,3 +1,5 @@
+pub(crate) mod plan;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -1027,6 +1029,21 @@ fn can_parse_direct_html_class(value: &Bound<'_, PyAny>) -> bool {
     false
 }
 
+fn is_single_html_class(value: &str) -> bool {
+    !value.is_empty() && value.trim().len() == value.len()
+        && !value.bytes().any(|b| b.is_ascii_whitespace())
+}
+
+fn html_class_pieces(value: &str) -> SmallVec<[&str; 4]> {
+    let mut pieces = SmallVec::new();
+    for piece in value.split_whitespace() {
+        if !pieces.contains(&piece) {
+            pieces.push(piece);
+        }
+    }
+    pieces
+}
+
 fn parse_html_class_value(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
@@ -1037,19 +1054,10 @@ fn parse_html_class_value(
     if value.is_exact_instance_of::<PyString>() {
         let s_obj = value.cast::<PyString>()?;
         if let Ok(s) = s_obj.to_str() {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Ok(None);
-            }
-            if !trimmed.bytes().any(|b| b.is_ascii_whitespace()) && trimmed.len() == s.len() {
+            if is_single_html_class(s) {
                 return Ok(Some(PyList::new(py, [value])?.unbind().into_any()));
             }
-            let mut pieces: SmallVec<[&str; 4]> = SmallVec::new();
-            for piece in s.split_whitespace() {
-                if !pieces.iter().any(|&item| item == piece) {
-                    pieces.push(piece);
-                }
-            }
+            let pieces = html_class_pieces(s);
             if pieces.is_empty() {
                 return Ok(None);
             }
@@ -1247,6 +1255,7 @@ struct ClassMetadata {
     positional_py_args: Arc<[Py<PyString>]>,
     signature: SignatureSpec,
     func: Option<Py<PyAny>>,
+    plan: Option<Arc<plan::RenderPlan>>,
     user_class: Option<Py<PyAny>>,
     attributes: Option<Py<PyAny>>,
 }
@@ -1589,20 +1598,7 @@ fn class_metadata_for_type(cls: &Bound<'_, PyType>) -> PyResult<Arc<ClassMetadat
     {
         metadata
     } else {
-        let metadata = Arc::new(ClassMetadata::from_type(cls)?);
-        let cleared = CLASS_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            let cleared = cache.len() >= MAX_CLASS_CACHE_ENTRIES;
-            if cleared {
-                cache.clear();
-            }
-            cache.insert(type_addr, metadata.clone());
-            cleared
-        });
-        if cleared {
-            clear_type_dependent_caches();
-        }
-        metadata
+        cache_class_metadata(type_addr, ClassMetadata::from_type(cls)?)
     };
     CLASS_CACHE_INDEX.with(|cache| {
         cache.borrow_mut()[class_metadata_cache_slot(type_addr)] =
@@ -1612,6 +1608,23 @@ fn class_metadata_for_type(cls: &Bound<'_, PyType>) -> PyResult<Arc<ClassMetadat
             });
     });
     Ok(metadata)
+}
+
+fn cache_class_metadata(type_addr: usize, metadata: ClassMetadata) -> Arc<ClassMetadata> {
+    let metadata = Arc::new(metadata);
+    let cleared = CLASS_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let cleared = cache.len() >= MAX_CLASS_CACHE_ENTRIES;
+        if cleared {
+            cache.clear();
+        }
+        cache.insert(type_addr, metadata.clone());
+        cleared
+    });
+    if cleared {
+        clear_type_dependent_caches();
+    }
+    metadata
 }
 
 impl ClassMetadata {
@@ -1673,6 +1686,7 @@ impl ClassMetadata {
             positional_py_args,
             signature,
             func,
+            plan: None,
             user_class,
             attributes,
         })
@@ -3871,6 +3885,12 @@ fn call_func_component(slf: &Bound<'_, RustComponent>) -> PyResult<Py<PyAny>> {
 
 fn render_func_component_into(slf: &Bound<'_, RustComponent>, out: &mut String) -> PyResult<()> {
     let py = slf.py();
+    let type_ptr = slf.borrow().type_ptr;
+    if let Some(plan) = with_class_metadata_by_ptr(type_ptr, slf, |m| m.plan.clone())? {
+        if plan.render(slf, out) {
+            return Ok(());
+        }
+    }
     let content = call_func_component(slf)?;
     render_value_into(content.bind(py), out)
 }
@@ -4263,7 +4283,11 @@ pub fn Component(func_or_class: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
     let is_lru: bool = func_or_class.is_instance(&lru_wrapper)?;
 
     if is_function || is_lru {
-        make_func_component(func_or_class)
+        let cls = make_func_component(func_or_class)?;
+        if is_function {
+            plan::prepare(func_or_class, cls.bind(py).cast::<PyType>()?);
+        }
+        Ok(cls)
     } else {
         let is_class: bool = inspect
             .getattr("isclass")?

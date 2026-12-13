@@ -202,6 +202,7 @@ pub fn initialize_submodules(py: Python<'_>, root: &Bound<'_, PyModule>) -> PyRe
         &["CustomHTMLElement", "MetaCharset", "classes"],
     )?;
     add_html_elements(py, &html)?;
+    crate::component::plan::register_html(&html)?;
     register_child(py, root, "html", &html)?;
     add_html_submodules(py, &html)?;
 
