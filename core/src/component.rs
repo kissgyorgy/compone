@@ -2643,22 +2643,18 @@ fn component_matches_flat_key_fast(
 // Leaf containers need only an ordered identity check. The cache owns all the
 // expected objects, so their addresses cannot be recycled during a comparison.
 #[inline]
+fn list_matches_identities(list: &Bound<'_, PyList>, expected: &[usize]) -> bool {
+    list.len() == expected.len() && expected.iter().enumerate().all(|(index, &ptr)| {
+        list.get_item(index).is_ok_and(|item| item.as_ptr() as usize == ptr)
+    })
+}
+
+#[inline]
 fn dict_matches_identities(dict: &Bound<'_, PyDict>, expected: &[usize]) -> bool {
-    if dict.len() * 2 != expected.len() {
-        return false;
-    }
-    let mut pos = 0;
-    let mut key = std::ptr::null_mut();
-    let mut value = std::ptr::null_mut();
-    for pair in expected.chunks_exact(2) {
-        // SAFETY: the GIL is held and no Python code runs during iteration.
-        // The borrowed pointers are only compared, never dereferenced or kept.
-        let found = unsafe { pyo3::ffi::PyDict_Next(dict.as_ptr(), &mut pos, &mut key, &mut value) };
-        if found == 0 || key as usize != pair[0] || value as usize != pair[1] {
-            return false;
-        }
-    }
-    true
+    let items = dict.iter();
+    items.len() * 2 == expected.len() && expected.chunks_exact(2).zip(items).all(|(pair, (key, value))| {
+        key.as_ptr() as usize == pair[0] && value.as_ptr() as usize == pair[1]
+    })
 }
 
 #[inline]
@@ -2699,14 +2695,8 @@ fn match_flat_op_fast(
             let Ok(list) = val.cast_exact::<PyList>() else {
                 return false;
             };
-            let n = *len as usize;
-            if list.len() != n {
-                return false;
-            }
-            let expected = &ptr_pool[*start as usize..*start as usize + n];
-            list.iter()
-                .zip(expected.iter())
-                .all(|(item, &p)| item.as_ptr() as usize == p)
+            let start = *start as usize;
+            list_matches_identities(list, &ptr_pool[start..start + *len as usize])
         }
         FlatKeyOp::TupleOfIdentities { start, len } => {
             let Ok(tuple) = val.cast_exact::<PyTuple>() else {
@@ -2737,7 +2727,10 @@ fn match_flat_op_fast(
             if list.len() != *len as usize {
                 return false;
             }
-            for item in list.iter() {
+            for index in 0..*len as usize {
+                let Ok(item) = list.get_item(index) else {
+                    return false;
+                };
                 if let Some(&FlatKeyOp::Identity(cached_ptr)) = ops.get(*cursor) {
                     *cursor += 1;
                     if item.as_ptr() as usize != cached_ptr {
@@ -2982,15 +2975,8 @@ fn match_flat_op_slow(
             let Ok(list) = value.cast_exact::<PyList>() else {
                 return Ok(false);
             };
-            let n = *len as usize;
-            if list.len() != n {
-                return Ok(false);
-            }
-            let expected = &ptr_pool[*start as usize..*start as usize + n];
-            Ok(list
-                .iter()
-                .zip(expected.iter())
-                .all(|(item, &p)| item.as_ptr() as usize == p))
+            let start = *start as usize;
+            Ok(list_matches_identities(list, &ptr_pool[start..start + *len as usize]))
         }
         FlatKeyOp::TupleOfIdentities { start, len } => {
             let Ok(tuple) = value.cast_exact::<PyTuple>() else {
