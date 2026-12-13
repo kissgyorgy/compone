@@ -325,11 +325,6 @@ fn is_markup_value(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<bool> {
     }
 }
 
-#[inline]
-pub fn is_clean_html_str(value: &str) -> bool {
-    value.as_bytes().iter().all(|&b| ESCAPE_TABLE[b as usize] == 0)
-}
-
 pub fn escape_str(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     escape_str_into(value, &mut escaped);

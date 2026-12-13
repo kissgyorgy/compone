@@ -13,7 +13,7 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyIterator, PyList, PyString, 
 use smallvec::SmallVec;
 
 use crate::escape::{
-    escape_str_into, escape_to_buffer, is_clean_html_str, is_safe_or_markup_value, safe_empty,
+    escape_str_into, escape_to_buffer, is_safe_or_markup_value, safe_empty,
     safe_from_str,
 };
 use crate::html::{attrs_to_dict, parse_html_class, render_attributes_into};
@@ -726,39 +726,44 @@ fn try_build_fast_component_from_cache(
             return Ok(None);
         }
 
-        if matches!(metadata.kind, ComponentKind::Func | ComponentKind::Class) {
-            if kwargs.is_none() {
-                if let Some((bound_args, bound_kwargs, _)) =
-                    bind_arguments_exact_positionals(py, &metadata.signature, args)
-                {
-                    return Ok(Some(RustComponent {
-                        type_ptr,
-                        kind: metadata.kind,
-                        args: bound_args,
-                        kwargs: InlineKwargs::from_vec(bound_kwargs),
-                        children: InlineChildren::Empty,
-                        extra: None,
-                    }));
+        let sig = &metadata.signature;
+        if !matches!(metadata.kind, ComponentKind::Func | ComponentKind::Class) {
+            return Ok(None);
+        }
+        let mut positional = Args::new();
+        match kwargs {
+            None if sig.all_required_positional => {
+                let items = args.iter_borrowed();
+                if items.len() != sig.params.len() {
+                    return Ok(None);
                 }
-            } else if let Some(kwargs_dict) = kwargs {
-                if args.is_empty() && metadata.signature.all_pos_or_kw_no_varkw {
-                    if let Some((bound_args, bound_kwargs, _)) =
-                        bind_arguments_in_keyword_order(py, &metadata.signature, kwargs_dict)
-                    {
-                        return Ok(Some(RustComponent {
-                            type_ptr,
-                            kind: metadata.kind,
-                            args: bound_args,
-                            kwargs: InlineKwargs::from_vec(bound_kwargs),
-                            children: InlineChildren::Empty,
-                            extra: None,
-                        }));
-                    }
+                for item in items {
+                    positional.push(item.to_owned().unbind());
                 }
             }
+            Some(kw) if args.is_empty() && sig.all_pos_or_kw_no_varkw
+                && sig.params.len() == sig.positional_args.len() => {
+                let items = kw.iter();
+                if items.len() != sig.params.len() {
+                    return Ok(None);
+                }
+                for (param, (key, value)) in sig.params.iter().zip(items) {
+                    if key.as_ptr() != param.py_name.as_ptr() {
+                        return Ok(None);
+                    }
+                    positional.push(value.unbind());
+                }
+            }
+            _ => return Ok(None),
         }
-
-        Ok(None)
+        Ok(Some(RustComponent {
+            type_ptr,
+            kind: metadata.kind,
+            args: positional,
+            kwargs: InlineKwargs::Empty,
+            children: InlineChildren::Empty,
+            extra: None,
+        }))
     })
 }
 
@@ -1288,23 +1293,6 @@ enum SlowCacheValue {
     SafeStr(String),
 }
 
-enum FastArgMatcher {
-    Identity(usize),
-    SnapshotEq(Py<PyAny>),
-}
-
-enum FastKeyMatch {
-    PureIdentity {
-        args: SmallVec<[usize; 4]>,
-        children: SmallVec<[usize; 2]>,
-    },
-    SnapshotArgs {
-        args: SmallVec<[FastArgMatcher; 4]>,
-        children: SmallVec<[usize; 2]>,
-    },
-    General,
-}
-
 struct FlatRenderCacheKey {
     fingerprint: u64,
     type_ptr: usize,
@@ -1312,7 +1300,7 @@ struct FlatRenderCacheKey {
     nkwargs: u16,
     nchildren: u16,
     has_slow: bool,
-    fast_match: FastKeyMatch,
+    identity_only: bool,
     ops: Box<[FlatKeyOp]>,
     ptr_pool: Box<[usize]>,
     _owners: Box<[Py<PyAny>]>,
@@ -2071,7 +2059,6 @@ fn render_instance(slf: &Bound<'_, RustComponent>) -> PyResult<Py<PyAny>> {
     let type_ptr;
     let kind;
     let empty_element_or_void;
-    let mut snapshot_probe = None;
     let mut fast_fp_result = None;
 
     {
@@ -2088,39 +2075,11 @@ fn render_instance(slf: &Bound<'_, RustComponent>) -> PyResult<Py<PyAny>> {
                 ComponentKind::Element | ComponentKind::Void | ComponentKind::Func
             )
         {
-            match probe_last_cache_fast(py, type_ptr, &borrowed) {
-                LastCacheProbe::Hit(entry) => {
-                    return Ok(entry.safe.clone_ref(py));
-                }
-                LastCacheProbe::SnapshotCheck {
-                    key,
-                    entry,
-                    pairs,
-                    reset_misses,
-                } => {
-                    snapshot_probe = Some((key, entry, pairs, reset_misses));
-                }
-                LastCacheProbe::Miss => {
-                    fast_fp_result =
-                        Some(compute_component_fingerprint_fast(py, type_ptr, &borrowed));
-                }
+            if let Some(entry) = probe_last_cache_fast(py, &borrowed) {
+                return Ok(entry.safe.clone_ref(py));
             }
+            fast_fp_result = Some(compute_component_fingerprint_fast(py, type_ptr, &borrowed));
         }
-    }
-
-    if let Some((key, entry, pairs, reset_misses)) = snapshot_probe {
-        let matched = pairs
-            .iter()
-            .all(|(snap, live)| snap.bind(py).eq(live.bind(py)).unwrap_or(false));
-        if matched {
-            if reset_misses {
-                update_last_cache_misses(type_ptr, &key, false);
-            }
-            return Ok(entry.safe.clone_ref(py));
-        }
-        update_last_cache_misses(type_ptr, &key, true);
-        let borrowed = slf.borrow();
-        fast_fp_result = Some(compute_component_fingerprint_fast(py, type_ptr, &borrowed));
     }
 
     if empty_element_or_void {
@@ -2248,7 +2207,6 @@ fn render_instance_into(slf: &Bound<'_, RustComponent>, out: &mut String) -> PyR
     let py = slf.py();
     let type_ptr;
     let kind;
-    let mut snapshot_probe = None;
     let mut fast_fp_result = None;
 
     {
@@ -2256,41 +2214,12 @@ fn render_instance_into(slf: &Bound<'_, RustComponent>, out: &mut String) -> PyR
         type_ptr = borrowed.type_ptr;
         kind = borrowed.kind;
         if kind == ComponentKind::Func {
-            match probe_last_cache_fast(py, type_ptr, &borrowed) {
-                LastCacheProbe::Hit(entry) => {
-                    out.push_str(&entry.rendered);
-                    return Ok(());
-                }
-                LastCacheProbe::SnapshotCheck {
-                    key,
-                    entry,
-                    pairs,
-                    reset_misses,
-                } => {
-                    snapshot_probe = Some((key, entry, pairs, reset_misses));
-                }
-                LastCacheProbe::Miss => {
-                    fast_fp_result =
-                        Some(compute_component_fingerprint_fast(py, type_ptr, &borrowed));
-                }
+            if let Some(entry) = probe_last_cache_fast(py, &borrowed) {
+                out.push_str(&entry.rendered);
+                return Ok(());
             }
+            fast_fp_result = Some(compute_component_fingerprint_fast(py, type_ptr, &borrowed));
         }
-    }
-
-    if let Some((key, entry, pairs, reset_misses)) = snapshot_probe {
-        let matched = pairs
-            .iter()
-            .all(|(snap, live)| snap.bind(py).eq(live.bind(py)).unwrap_or(false));
-        if matched {
-            if reset_misses {
-                update_last_cache_misses(type_ptr, &key, false);
-            }
-            out.push_str(&entry.rendered);
-            return Ok(());
-        }
-        update_last_cache_misses(type_ptr, &key, true);
-        let borrowed = slf.borrow();
-        fast_fp_result = Some(compute_component_fingerprint_fast(py, type_ptr, &borrowed));
     }
 
     match fast_fp_result {
@@ -2365,121 +2294,23 @@ fn bloom_insert(fingerprint: u64) {
     });
 }
 
-enum LastCacheProbe {
-    Hit(Rc<RenderedCacheEntry>),
-    SnapshotCheck {
-        key: Rc<FlatRenderCacheKey>,
-        entry: Rc<RenderedCacheEntry>,
-        pairs: SmallVec<[(Py<PyAny>, Py<PyAny>); 4]>,
-        reset_misses: bool,
-    },
-    Miss,
-}
-
 #[inline]
-fn probe_last_cache_fast(
-    py: Python<'_>,
-    type_ptr: usize,
-    borrowed: &RustComponent,
-) -> LastCacheProbe {
+fn probe_last_cache_fast(py: Python<'_>, component: &RustComponent) -> Option<Rc<RenderedCacheEntry>> {
+    let type_ptr = component.type_ptr;
     LAST_RENDER_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let Some(cached) = cache[last_render_cache_slot(type_ptr)].as_mut() else {
-            return LastCacheProbe::Miss;
-        };
+        let cached = cache[last_render_cache_slot(type_ptr)].as_mut()?;
         if cached.type_ptr != type_ptr || cached.misses >= 2 || cached.key.has_slow {
-            return LastCacheProbe::Miss;
+            return None;
         }
-        match &cached.key.fast_match {
-            FastKeyMatch::PureIdentity { args, children } => {
-                if borrowed.kwargs.is_empty()
-                    && borrowed.args.len() == args.len()
-                    && borrowed.children.len() == children.len()
-                    && borrowed
-                        .args
-                        .iter()
-                        .zip(args.iter())
-                        .all(|(a, &p)| a.as_ptr() as usize == p)
-                    && borrowed
-                        .children
-                        .as_slice()
-                        .iter()
-                        .zip(children.iter())
-                        .all(|(c, &p)| c.as_ptr() as usize == p)
-                {
-                    if cached.misses != 0 {
-                        cached.misses = 0;
-                    }
-                    LastCacheProbe::Hit(cached.entry.clone())
-                } else {
-                    cached.misses = cached.misses.saturating_add(1);
-                    LastCacheProbe::Miss
-                }
-            }
-            FastKeyMatch::SnapshotArgs { args, children } => {
-                if !borrowed.kwargs.is_empty()
-                    || borrowed.args.len() != args.len()
-                    || borrowed.children.len() != children.len()
-                    || !borrowed
-                        .children
-                        .as_slice()
-                        .iter()
-                        .zip(children.iter())
-                        .all(|(c, &p)| c.as_ptr() as usize == p)
-                {
-                    cached.misses = cached.misses.saturating_add(1);
-                    return LastCacheProbe::Miss;
-                }
-                let mut pairs: SmallVec<[(Py<PyAny>, Py<PyAny>); 4]> = SmallVec::new();
-                for (live, matcher) in borrowed.args.iter().zip(args.iter()) {
-                    match matcher {
-                        FastArgMatcher::Identity(ptr) => {
-                            if live.as_ptr() as usize != *ptr {
-                                cached.misses = cached.misses.saturating_add(1);
-                                return LastCacheProbe::Miss;
-                            }
-                        }
-                        FastArgMatcher::SnapshotEq(snap) => {
-                            pairs.push((snap.clone_ref(py), live.clone_ref(py)));
-                        }
-                    }
-                }
-                LastCacheProbe::SnapshotCheck {
-                    key: cached.key.clone(),
-                    entry: cached.entry.clone(),
-                    pairs,
-                    reset_misses: cached.misses != 0,
-                }
-            }
-            FastKeyMatch::General => {
-                if component_matches_flat_key_fast(py, type_ptr, borrowed, &cached.key) {
-                    if cached.misses != 0 {
-                        cached.misses = 0;
-                    }
-                    LastCacheProbe::Hit(cached.entry.clone())
-                } else {
-                    cached.misses = cached.misses.saturating_add(1);
-                    LastCacheProbe::Miss
-                }
-            }
+        if component_matches_flat_key_fast(py, type_ptr, component, &cached.key) {
+            cached.misses = 0;
+            Some(cached.entry.clone())
+        } else {
+            cached.misses += 1;
+            None
         }
     })
-}
-
-#[inline]
-fn update_last_cache_misses(type_ptr: usize, key: &Rc<FlatRenderCacheKey>, increment: bool) {
-    LAST_RENDER_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(cached) = cache[last_render_cache_slot(type_ptr)].as_mut() {
-            if cached.type_ptr == type_ptr && Rc::ptr_eq(&cached.key, key) {
-                cached.misses = if increment {
-                    cached.misses.saturating_add(1)
-                } else {
-                    0
-                };
-            }
-        }
-    });
 }
 
 fn render_last_cache_slow_safe(
@@ -2732,18 +2563,10 @@ fn component_matches_flat_key_fast(
         return false;
     }
 
-    if let FastKeyMatch::PureIdentity { args, children } = &key.fast_match {
-        return borrowed.kwargs.is_empty()
-            && borrowed
-                .args
-                .iter()
-                .zip(args.iter())
-                .all(|(a, &p)| a.as_ptr() as usize == p)
-            && borrowed
-                .children
-                .as_slice()
-                .iter()
-                .zip(children.iter())
+    if key.identity_only {
+        let (args, children) = key.ptr_pool.split_at(borrowed.args.len());
+        return borrowed.args.iter().zip(args).all(|(a, &p)| a.as_ptr() as usize == p)
+            && borrowed.children.as_slice().iter().zip(children)
                 .all(|(c, &p)| c.as_ptr() as usize == p);
     }
 
@@ -2797,6 +2620,27 @@ fn component_matches_flat_key_fast(
             &mut cursor,
             MAX_RENDER_CACHE_KEY_DEPTH,
         ) {
+            return false;
+        }
+    }
+    true
+}
+
+// Leaf containers need only an ordered identity check. The cache owns all the
+// expected objects, so their addresses cannot be recycled during a comparison.
+#[inline]
+fn dict_matches_identities(dict: &Bound<'_, PyDict>, expected: &[usize]) -> bool {
+    if dict.len() * 2 != expected.len() {
+        return false;
+    }
+    let mut pos = 0;
+    let mut key = std::ptr::null_mut();
+    let mut value = std::ptr::null_mut();
+    for pair in expected.chunks_exact(2) {
+        // SAFETY: the GIL is held and no Python code runs during iteration.
+        // The borrowed pointers are only compared, never dereferenced or kept.
+        let found = unsafe { pyo3::ffi::PyDict_Next(dict.as_ptr(), &mut pos, &mut key, &mut value) };
+        if found == 0 || key as usize != pair[0] || value as usize != pair[1] {
             return false;
         }
     }
@@ -2868,21 +2712,9 @@ fn match_flat_op_fast(
             let Ok(dict) = val.cast_exact::<PyDict>() else {
                 return false;
             };
-            let n = *len as usize;
-            if dict.len() != n {
-                return false;
-            }
-            let expected = &ptr_pool[*start as usize..*start as usize + n * 2];
-            let mut idx = 0;
-            for (k, v) in dict.iter() {
-                if k.as_ptr() as usize != expected[idx]
-                    || v.as_ptr() as usize != expected[idx + 1]
-                {
-                    return false;
-                }
-                idx += 2;
-            }
-            true
+            let start = *start as usize;
+            let expected = &ptr_pool[start..start + *len as usize * 2];
+            dict_matches_identities(dict, expected)
         }
         FlatKeyOp::List(len) => {
             let Ok(list) = val.cast_exact::<PyList>() else {
@@ -3164,21 +2996,9 @@ fn match_flat_op_slow(
             let Ok(dict) = value.cast_exact::<PyDict>() else {
                 return Ok(false);
             };
-            let n = *len as usize;
-            if dict.len() != n {
-                return Ok(false);
-            }
-            let expected = &ptr_pool[*start as usize..*start as usize + n * 2];
-            let mut idx = 0;
-            for (k, v) in dict.iter() {
-                if k.as_ptr() as usize != expected[idx]
-                    || v.as_ptr() as usize != expected[idx + 1]
-                {
-                    return Ok(false);
-                }
-                idx += 2;
-            }
-            Ok(true)
+            let start = *start as usize;
+            let expected = &ptr_pool[start..start + *len as usize * 2];
+            Ok(dict_matches_identities(dict, expected))
         }
         FlatKeyOp::List(len) => {
             let Ok(list) = value.cast::<PyList>() else {
@@ -3475,123 +3295,6 @@ fn is_identity_match_value(val: &Bound<'_, PyAny>) -> bool {
         || val.is_exact_instance_of::<PyFloat>()
 }
 
-fn try_build_clean_str_snapshot(
-    val: &Bound<'_, PyAny>,
-    depth: usize,
-) -> PyResult<Option<Py<PyAny>>> {
-    if depth == 0 {
-        return Ok(None);
-    }
-    let py = val.py();
-    if let Ok(s) = val.cast_exact::<PyString>() {
-        if s.to_str().is_ok_and(is_clean_html_str) {
-            return Ok(Some(val.clone().unbind()));
-        }
-        return Ok(None);
-    }
-    if let Ok(list) = val.cast_exact::<PyList>() {
-        let mut items = Vec::with_capacity(list.len());
-        for item in list.iter() {
-            let Some(snap_item) = try_build_clean_str_snapshot(&item, depth - 1)? else {
-                return Ok(None);
-            };
-            items.push(snap_item);
-        }
-        return Ok(Some(PyList::new(py, items)?.unbind().into_any()));
-    }
-    if let Ok(dict) = val.cast_exact::<PyDict>() {
-        let snap_dict = PyDict::new(py);
-        for (k, v) in dict.iter() {
-            let Some(snap_k) = try_build_clean_str_snapshot(&k, depth - 1)? else {
-                return Ok(None);
-            };
-            let Some(snap_v) = try_build_clean_str_snapshot(&v, depth - 1)? else {
-                return Ok(None);
-            };
-            snap_dict.set_item(snap_k, snap_v)?;
-        }
-        return Ok(Some(snap_dict.unbind().into_any()));
-    }
-    if let Ok(tuple) = val.cast_exact::<PyTuple>() {
-        let mut items = Vec::with_capacity(tuple.len());
-        for item in tuple.iter_borrowed() {
-            let Some(snap_item) = try_build_clean_str_snapshot(&item, depth - 1)? else {
-                return Ok(None);
-            };
-            items.push(snap_item);
-        }
-        return Ok(Some(PyTuple::new(py, items)?.unbind().into_any()));
-    }
-    Ok(None)
-}
-
-fn build_fast_key_match(
-    py: Python<'_>,
-    slf: &Bound<'_, RustComponent>,
-    has_slow: bool,
-) -> PyResult<FastKeyMatch> {
-    if has_slow {
-        return Ok(FastKeyMatch::General);
-    }
-    let (args, fast_children) = {
-        let borrowed = slf.borrow();
-        if !borrowed.kwargs.is_empty() {
-            return Ok(FastKeyMatch::General);
-        }
-        let children_slice = borrowed.children.as_slice();
-        let mut fast_children: SmallVec<[usize; 2]> = SmallVec::with_capacity(children_slice.len());
-        for child in children_slice {
-            if !is_identity_match_value(child.bind(py)) {
-                return Ok(FastKeyMatch::General);
-            }
-            fast_children.push(child.as_ptr() as usize);
-        }
-        let mut all_identity = true;
-        let mut fast_ptrs: SmallVec<[usize; 4]> = SmallVec::with_capacity(borrowed.args.len());
-        for arg in &borrowed.args {
-            if !is_identity_match_value(arg.bind(py)) {
-                all_identity = false;
-                break;
-            }
-            fast_ptrs.push(arg.as_ptr() as usize);
-        }
-        if all_identity {
-            return Ok(FastKeyMatch::PureIdentity {
-                args: fast_ptrs,
-                children: fast_children,
-            });
-        }
-        (clone_args(py, &borrowed.args), fast_children)
-    };
-
-    let mut fast_args: SmallVec<[FastArgMatcher; 4]> = SmallVec::with_capacity(args.len());
-    let mut snapshot_count = 0usize;
-    for arg in &args {
-        let arg_bound = arg.bind(py);
-        if is_identity_match_value(arg_bound) {
-            fast_args.push(FastArgMatcher::Identity(arg.as_ptr() as usize));
-        } else if snapshot_count < 2 {
-            if let Some(snap) = try_build_clean_str_snapshot(arg_bound, MAX_RENDER_CACHE_KEY_DEPTH)?
-            {
-                snapshot_count += 1;
-                fast_args.push(FastArgMatcher::SnapshotEq(snap));
-            } else {
-                return Ok(FastKeyMatch::General);
-            }
-        } else {
-            return Ok(FastKeyMatch::General);
-        }
-    }
-    if (1..=2).contains(&snapshot_count) {
-        Ok(FastKeyMatch::SnapshotArgs {
-            args: fast_args,
-            children: fast_children,
-        })
-    } else {
-        Ok(FastKeyMatch::General)
-    }
-}
-
 fn render_cache_key(slf: &Bound<'_, RustComponent>) -> PyResult<Option<FlatRenderCacheKey>> {
     let py = slf.py();
     let mut builder = FlatKeyBuilder {
@@ -3616,7 +3319,13 @@ fn render_cache_key(slf: &Bound<'_, RustComponent>) -> PyResult<Option<FlatRende
         return Ok(None);
     }
     let has_slow = !builder.slow_values.is_empty();
-    let fast_match = build_fast_key_match(py, slf, has_slow)?;
+    let borrowed = slf.borrow();
+    let values = borrowed.args.iter().chain(borrowed.children.as_slice());
+    let identity_only = !has_slow && borrowed.kwargs.is_empty()
+        && values.clone().all(|v| is_identity_match_value(v.bind(py)));
+    if identity_only {
+        builder.ptr_pool.extend(values.map(|v| v.as_ptr() as usize));
+    }
     Ok(Some(FlatRenderCacheKey {
         fingerprint: builder.hasher.finish(),
         type_ptr,
@@ -3624,7 +3333,7 @@ fn render_cache_key(slf: &Bound<'_, RustComponent>) -> PyResult<Option<FlatRende
         nkwargs,
         nchildren,
         has_slow,
-        fast_match,
+        identity_only,
         ops: builder.ops.into_boxed_slice(),
         ptr_pool: builder.ptr_pool.into_boxed_slice(),
         _owners: builder.owners.into_boxed_slice(),
