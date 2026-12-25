@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.30.0", features = ["abi3-py310", "extension-module"] }
-smallvec = "1.15.1"
+smallvec = "2.0.0"
 
 [profile.release]
 lto = "fat"
